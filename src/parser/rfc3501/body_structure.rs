@@ -145,7 +145,47 @@ fn body_param(i: &[u8]) -> IResult<&[u8], BodyParams<'_>> {
     .parse(i)
 }
 
+/// The deepest body structure or body extension nesting accepted. Both
+/// parsers recurse once per level; a server reporting a message nested
+/// thousands of multiparts deep would otherwise overflow the stack of the
+/// thread that parses its response. Real mail stays far below this (Dovecot
+/// caps MIME nesting at 100 by default).
+pub const MAX_NESTING: usize = 256;
+
+thread_local! {
+    static NESTING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One level of [`MAX_NESTING`], released when dropped (also on an early
+/// error return), so a parse that fails at any depth leaves no residue.
+struct Nesting;
+
+impl Nesting {
+    fn enter(i: &[u8]) -> Result<Self, nom::Err<nom::error::Error<&[u8]>>> {
+        let depth = NESTING.with(|nesting| {
+            let depth = nesting.get() + 1;
+            nesting.set(depth);
+            depth
+        });
+        let entered = Self;
+        if depth > MAX_NESTING {
+            return Err(nom::Err::Failure(nom::error::Error::new(
+                i,
+                nom::error::ErrorKind::TooLarge,
+            )));
+        }
+        Ok(entered)
+    }
+}
+
+impl Drop for Nesting {
+    fn drop(&mut self) {
+        NESTING.with(|nesting| nesting.set(nesting.get() - 1));
+    }
+}
+
 fn body_extension(i: &[u8]) -> IResult<&[u8], BodyExtension<'_>> {
+    let _level = Nesting::enter(i)?;
     alt((
         map(number, BodyExtension::Num),
         // Cannot find documentation on character encoding for body extension values.
@@ -176,7 +216,9 @@ fn body_type_basic(i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
             // RFC 3501 requires media type and subtype strings, but Proton Mail
             // Bridge sends NIL NIL for an attachment without Content-Type. Such
             // a part is an opaque file, so read it as APPLICATION/OCTET-STREAM.
-            map(nstring_utf8, |ty| ty.unwrap_or(Cow::Borrowed("APPLICATION"))),
+            map(nstring_utf8, |ty| {
+                ty.unwrap_or(Cow::Borrowed("APPLICATION"))
+            }),
             tag(" "),
             map(nstring_utf8, |subtype| {
                 subtype.unwrap_or(Cow::Borrowed("OCTET-STREAM"))
@@ -311,6 +353,7 @@ fn body_type_multipart(i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
 }
 
 pub(crate) fn body(i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
+    let _level = Nesting::enter(i)?;
     paren_delimited(alt((
         body_type_text,
         body_type_message,
@@ -593,5 +636,62 @@ mod tests {
                 });
             }
         );
+    }
+
+    /// `levels` body structures nested in each other: multiparts around
+    /// one text part.
+    fn nested(levels: usize) -> String {
+        let (mut structure, _) = mock_body_text();
+        for _ in 1..levels {
+            structure = format!(r#"({structure} "MIXED")"#);
+        }
+        structure
+    }
+
+    /// Debug builds spend far more stack per level than release builds; the
+    /// cap must hold before either overflows.
+    fn on_a_large_stack(test: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(test)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn test_body_structure_nesting_is_bounded() {
+        on_a_large_stack(|| {
+            let deepest = nested(MAX_NESTING);
+            assert_matches!(body(deepest.as_bytes()), Ok((rest, _)) => assert!(rest.is_empty()));
+            assert_matches!(
+                body(nested(MAX_NESTING + 1).as_bytes()),
+                Err(nom::Err::Failure(_))
+            );
+            // A refusal far beyond the cap stops at it instead of recursing on.
+            assert_matches!(body(nested(100_000).as_bytes()), Err(nom::Err::Failure(_)));
+            // Every level was released: the deepest accepted structure
+            // still parses after the refusals.
+            assert_matches!(body(deepest.as_bytes()), Ok(_));
+        });
+    }
+
+    #[test]
+    fn test_body_extension_nesting_is_bounded() {
+        on_a_large_stack(|| {
+            let list = |levels: usize| {
+                let mut extension = "1".to_owned();
+                for _ in 0..levels {
+                    extension = format!("({extension})");
+                }
+                extension
+            };
+            // One level for the number itself.
+            assert_matches!(body_extension(list(MAX_NESTING - 1).as_bytes()), Ok(_));
+            assert_matches!(
+                body_extension(list(MAX_NESTING).as_bytes()),
+                Err(nom::Err::Failure(_))
+            );
+        });
     }
 }
